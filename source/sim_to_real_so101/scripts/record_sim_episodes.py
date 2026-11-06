@@ -429,10 +429,19 @@ def clear_reset_buf(env):
 
 # ── Real-camera pixel→world homography ───────────────────────────────────────
 # Origin: top-left corner of the real overhead image.
+# Recalibrated 2026-10-29 from 4 image corners matched to physical graph paper,
+# after the camera rig was stabilized/anchored (supersedes the 2026-10-12 fit,
+# which was for the old, pre-stabilization camera position).
+#
+#   Corner  real px          world (cm)   world (m)
+#   TL      (  0,   0)       ( 0.5,  0)   (0.005,  0.000)
+#   TR      (639,   0)       (65.5,  0)   (0.655,  0.000)
+#   BL      (  0, 479)       ( 0,  49)    (0.000,  0.490)
+#   BR      (639, 479)       (66,  49)    (0.660,  0.490)
 _H_REAL = np.array([
-    [+1.0641627654969605e-03, +4.4363254411092787e-05, +0.0000000000000000e+00],
-    [+0.0000000000000000e+00, +1.1090813850672171e-03, +0.0000000000000000e+00],
-    [+0.0000000000000000e+00, +1.3048009790061474e-04, +1.0000000000000000e+00],
+    [+1.0172143528975417e-03, -1.0438413127852382e-05, +4.9999998882412910e-03],
+    [+0.0000000000000000e+00, +1.0074649824954689e-03, +0.0000000000000000e+00],
+    [+0.0000000000000000e+00, -3.1631727276393699e-05, +1.0000000000000000e+00],
 ], dtype=np.float64)
 _H_REAL_INV = np.linalg.inv(_H_REAL)
 
@@ -443,8 +452,10 @@ _CUP_HSV_LO = np.array(( 15,  50,  50), dtype=np.uint8)   # yellow/orange cup
 _CUP_HSV_HI = np.array(( 38, 255, 255), dtype=np.uint8)
 
 # ── Real-world → Isaac coordinate offsets ───────────────────────────────────
-REAL_TO_ISAAC_X_OFFSET_M = +0.31
-REAL_TO_ISAAC_Y_OFFSET_M = +0.090
+# 2026-10-29: updated to match replay_episodes.py's eye-tuned values for the
+# anchored camera (was +0.31 / +0.090, tuned for the old camera position).
+REAL_TO_ISAAC_X_OFFSET_M = +0.32  # adjusted by eye.  increased X moves SIM left
+REAL_TO_ISAAC_Y_OFFSET_M = +0.11  # adjusted by eye.  increased Y moves SIM down
 
 
 def pix2world_real(col: float, row: float):

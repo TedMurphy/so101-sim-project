@@ -143,28 +143,30 @@ from sim_to_real_so101.utils.lerobot_interface import LeRobotSO101Interface
 from apply_graphpaper_texture import apply_graphpaper_texture
 
 # ── Homography: pixel ↔ world coordinate transforms ──────────────────────────
-# Recalibrated 2026-10-12 from 4 image corners matched to physical graph paper.
+# Recalibrated 2026-10-29 from 4 image corners matched to physical graph paper,
+# after the camera rig was stabilized/anchored (supersedes the 2026-10-12 fit
+# below, which was for the old, pre-stabilization camera position).
 # 640x480 images.
 #
 # Calibration points (image corners → physical paper measurements):
 #
 #   Corner  real px          world (cm)   world (m)
-#   TL      (  0,   0)       ( 0,  0)     (0.000,  0.000)
-#   TR      (639,   0)       (68,  0)     (0.680,  0.000)
-#   BL      (  0, 479)       ( 2, 50)     (0.020,  0.500)
-#   BR      (639, 479)       (66, 50)     (0.660,  0.500)
+#   TL      (  0,   0)       ( 0.5,  0)   (0.005,  0.000)
+#   TR      (639,   0)       (65.5,  0)   (0.655,  0.000)
+#   BL      (  0, 479)       ( 0,  49)    (0.000,  0.490)
+#   BR      (639, 479)       (66,  49)    (0.660,  0.490)
 #
 #   world_X  increases to the right in the image (0 at left edge)
-#   world_Y  increases downward in the image (0 at top edge, 0.50 m at bottom)
+#   world_Y  increases downward in the image (0 at top edge, 0.49 m at bottom)
 #   isaac_x = -world_X + X_OFFSET
 #   isaac_y =  world_Y + Y_OFFSET
 #
 # Residuals: exact fit (4 pts each — minimal set)
 
 _H_REAL = np.array([
-    [+1.0641627654969605e-03, +4.4363254411092787e-05, +0.0000000000000000e+00],
-    [+0.0000000000000000e+00, +1.1090813850672171e-03, +0.0000000000000000e+00],
-    [+0.0000000000000000e+00, +1.3048009790061474e-04, +1.0000000000000000e+00],
+    [+1.0172143528975417e-03, -1.0438413127852382e-05, +4.9999998882412910e-03],
+    [+0.0000000000000000e+00, +1.0074649824954689e-03, +0.0000000000000000e+00],
+    [+0.0000000000000000e+00, -3.1631727276393699e-05, +1.0000000000000000e+00],
 ], dtype=np.float64)
 
 _H_REAL_INV = np.linalg.inv(_H_REAL)
@@ -309,8 +311,8 @@ SIM_GRID_SAMPLES        =  30     # points sampled per line to capture perspecti
 # These are estimated from one episode.  Refine by averaging over multiple episodes.
 #REAL_TO_ISAAC_X_OFFSET_M = +0.30  # derived 2026-10-14: real TL(0,0) → Isaac(+0.30,+0.10)    # metres; added to (-real_X)
 #REAL_TO_ISAAC_Y_OFFSET_M = +0.09  # derived 2026-10-15: refined from +0.10 — both cylinder and cup were 1 cm too high in Isaac Y
-REAL_TO_ISAAC_X_OFFSET_M = +0.31  # adjusted by eye.  increased X moves SIM left
-REAL_TO_ISAAC_Y_OFFSET_M = +0.090  # adjusted by eye.  increased Y moves SIM down
+REAL_TO_ISAAC_X_OFFSET_M = +0.32  # adjusted by eye.  increased X moves SIM left
+REAL_TO_ISAAC_Y_OFFSET_M = +0.11  # adjusted by eye.  increased Y moves SIM down
 
 def real_world_to_isaac(wx, wy):
     """Convert _H_REAL world coords to Isaac world coords.

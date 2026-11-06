@@ -31,9 +31,9 @@ from .so101_env_cfg import (
 
 assets_path = os.path.dirname(os.path.abspath(assets.__file__))
 
-CAMERA_HEIGHT_ABOVE_TABLE = 0.538     # was 0.61
-CAMERA_Y= 0.383     # distance from back to front 45
-CAMERA_X= -0.025     # distance from middle
+CAMERA_HEIGHT_ABOVE_TABLE = 0.53     # was 0.538 
+CAMERA_Y= 0.37     # distance from back to front (was 0.40)
+CAMERA_X= -0.005     # distance from middle (was -0.01)
 CAMERA_FOV_DEG = 67.0   # was 69.0
 CAMERA_APERTURE_MM = 28.0
 CAMERA_FOCAL_LENGTH_MM = CAMERA_APERTURE_MM / (2 * np.tan(np.deg2rad(CAMERA_FOV_DEG / 2)))
@@ -47,7 +47,7 @@ CAMERA_FOCAL_LENGTH_MM = CAMERA_APERTURE_MM / (2 * np.tan(np.deg2rad(CAMERA_FOV_
 #   TILT_Y_DEG : left/right roll   — positive tilts mat clockwise in image
 #
 #   Start at 0, 0 to confirm you get the original image, then nudge from there.
-TILT_X_DEG = -4.0   # was 2.0
+TILT_X_DEG = -1.5   # was 2.0 (was -4.0)
 TILT_Y_DEG = 0.0   # was -1.0
 
 # BEFORE (broken):

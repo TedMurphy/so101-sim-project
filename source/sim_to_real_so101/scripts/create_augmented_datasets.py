@@ -3,10 +3,12 @@
 create_augmented_datasets.py
 ============================
 Builds 3 augmented LeRobot v3.0 datasets from two source datasets:
+# "FullGrid" changed to "AnchoredCamera" throughout.  may need to change again, depending on what datasets you are using
+# 10/29/2026
 
-  1. FullGrid_double_sim   : 15 SIM episodes  × 2 → 30, shuffled
-  2. FullGrid_double_real  : 15 REAL episodes × 2 → 30, shuffled
-  3. FullGrid_combo_real_sim : 15 SIM + 15 REAL → 30, shuffled
+  1. AnchoredCamera_double_sim   : 15 SIM episodes  × 2 → 30, shuffled
+  2. AnchoredCamera_double_real  : 15 REAL episodes × 2 → 30, shuffled
+  3. AnchoredCamera_combo_real_sim : 15 SIM + 15 REAL → 30, shuffled
 
 For each new dataset:
   - Shuffles/duplicates episodes with a fixed seed (printed to stdout)
@@ -39,34 +41,61 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from huggingface_hub import snapshot_download, HfApi
 
+
+def with_retries(fn, *, tries: int = 5, base_delay: float = 5.0, what: str = "operation"):
+    """
+    Call fn() with exponential-backoff retries.
+
+    The HF Hub API occasionally hangs or read-times-out on create_repo /
+    upload_folder (seen as httpx.ReadTimeout / httpcore.ReadTimeout) — this is
+    a transient network/server hiccup, not a problem with the data we built.
+    Retrying almost always succeeds on the 2nd or 3rd attempt.
+    """
+    last_exc = None
+    for attempt in range(1, tries + 1):
+        try:
+            return fn()
+        except Exception as e:
+            last_exc = e
+            if attempt == tries:
+                break
+            delay = base_delay * (2 ** (attempt - 1))
+            print(f"  [RETRY] {what} failed (attempt {attempt}/{tries}): {e!r}")
+            print(f"  [RETRY] Retrying in {delay:.0f}s …")
+            time.sleep(delay)
+    raise RuntimeError(f"{what} failed after {tries} attempts") from last_exc
+
 # ── Configuration ──────────────────────────────────────────────────────────────
 HF_OWNER   = "Screener2"
-SIM_REPO   = f"{HF_OWNER}/FullGrid_20261007_sim"
-REAL_REPO  = f"{HF_OWNER}/FullGrid_20261007_095459"
+SIM_REPO   = f"{HF_OWNER}/AnchoredCamera_20261028_sim"
+REAL_REPO  = f"{HF_OWNER}/AnchoredCamera_20261028_141938"
 CACHE_DIR  = Path.home() / ".cache" / "huggingface" / "lerobot"
 VIDEO_CAM  = "observation.images.overhead"
 VIDEO_TS_COL = f"videos/{VIDEO_CAM}/from_timestamp"
+FRAME_W, FRAME_H = 640, 480   # overhead camera resolution (matches cylinder_to_target_env_cfg.py)
 
 TARGETS = [
     {
-        "repo_id":    f"{HF_OWNER}/FullGrid_double_sim",
+        "repo_id":    f"{HF_OWNER}/AnchoredCamera_double_sim",
         "episodes":   [("sim", i) for i in range(15)] * 2,   # 30 total, shuffled
         "task":       "Green cylinder to yellow bucket (sim)",
     },
     {
-        "repo_id":    f"{HF_OWNER}/FullGrid_double_real",
+        "repo_id":    f"{HF_OWNER}/AnchoredCamera_double_real",
         "episodes":   [("real", i) for i in range(15)] * 2,  # 30 total, shuffled
         "task":       "Green cylinder to yellow bucket",
     },
     {
-        "repo_id":    f"{HF_OWNER}/FullGrid_combo_real_sim",
+        "repo_id":    f"{HF_OWNER}/AnchoredCamera_combo_real_sim",
         "episodes":   [("sim",  i) for i in range(15)]        # 30 total, shuffled
                     + [("real", i) for i in range(15)],
         "task":       "Green cylinder to yellow bucket",
@@ -173,61 +202,132 @@ def get_video_duration(video_file: Path) -> float:
     return float(json.loads(result.stdout)["format"]["duration"])
 
 
-def extract_clip(src_video: Path, start: float, n_frames_to_extract: int, out: Path):
+# ── Video pipeline: direct-decode + single continuous encode ──────────────────
+#
+# 2026-11-02: extract_clip()+concatenate_clips() (seek+re-encode each episode to
+# its own H.264 clip, then stitch with the ffmpeg concat demuxer) is RETIRED.
+# verify_video_alignment.py proved it was silently dropping exactly one frame
+# per episode: every augmented dataset's video came out exactly
+# len(episodes) frames short of its declared total_frames, with the
+# from_timestamp/actual-frame drift growing perfectly linearly
+# (ep0 → 1.00 frame, ep1 → 2.00, … ep29 → 30.00). The per-clip sanity check in
+# the old extract_clip() path (get_video_duration() → round(duration*fps))
+# didn't catch it because it compares container *duration*, not actual decoded
+# frame count — a clip (or the concat-demuxer seam joining two clips) can come
+# out one frame short while still reporting a duration that rounds to the
+# "right" number. (A synthetic repro of the exact mechanism — most likely
+# libx264 B-frame/lookahead behavior on a short, exact-frame-count clip, or a
+# concat-demuxer timestamp-continuity fixup at the splice — did not reproduce
+# cleanly at small scale; the bug is empirically confirmed on the real
+# datasets via verify_video_alignment.py, not independently re-derived here.)
+# This is almost certainly why every policy trained on a
+# double_real/double_sim/combo_real_sim dataset failed on the real robot while
+# REAL/SIM (built the old way, by record_sim_episodes.py's AV1VideoWriter —
+# one continuous encode, no splice) worked fine: images and actions were
+# progressively misaligned by a growing frame offset.
+#
+# The fix mirrors record_sim_episodes.py's AV1VideoWriter exactly: there is no
+# splice. Frames are decoded directly from each source episode's video and
+# piped straight into ONE ongoing ffmpeg encode for the whole output dataset,
+# in the new (shuffled/duplicated) episode order. Our own Python frame counter
+# is the single source of truth for how many frames were written — matching
+# exactly what the metadata math below assumes — instead of trusting a
+# re-encoded intermediate file's reported duration.
+
+def decode_episode_frames(src_video: Path, start: float, n_frames: int,
+                           width: int = FRAME_W, height: int = FRAME_H) -> list[np.ndarray]:
     """
-    Extract exactly n_frames_to_extract frames from src_video starting at `start` seconds.
+    Decode exactly n_frames raw RGB24 frames from src_video starting at `start`
+    seconds, returning a list of (height, width, 3) uint8 numpy arrays.
 
-    We use -frames:v (frame count) instead of -t (duration) to guarantee the
-    extracted clip contains EXACTLY the requested number of frames.
-
-    With -t n_frames/fps, Isaac Sim (exact 30 fps) hits a boundary-frame bug:
-    the duration lands exactly on the next frame's PTS, causing ffmpeg to include
-    one extra frame.  That shifts every downstream episode's PTS by one frame,
-    so from_timestamp / to_timestamp no longer match the concatenated video —
-    the player overshoots by a frame and briefly renders the next episode's first
-    frame before looping.  -frames:v is immune to this because it counts, not times.
-
-    We re-encode with libx264 (CRF 15, fast preset) rather than stream-copy.
-    Stream-copy preserves the original PTS (e.g. a clip at t=60s keeps PTS≈60s),
-    which causes the concat demuxer to produce a video with timestamp gaps —
-    episodes 7+ appear to not play because the player jumps forward in time.
-    Re-encoding resets PTS to start at 0 for every clip.
+    Uses the same fast-seek + -frames:v (frame count, not duration) approach
+    extract_clip() used — this part was never the bug — but decodes straight
+    to raw video instead of re-encoding to an intermediate H.264 clip, which is
+    what silently dropped a frame (see module comment above).
     """
-    out.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["ffmpeg", "-y",
-         "-ss", f"{start:.6f}",              # fast seek before -i
-         "-i", str(src_video),
-         "-frames:v", str(n_frames_to_extract),  # exact frame count, NOT -t duration
-         "-c:v", "libx264",
-         "-preset", "fast",
-         "-crf", "15",                        # visually near-lossless
-         "-reset_timestamps", "1",            # PTS starts at 0 in output clip
-         str(out)],
-        check=True,
-        capture_output=True,
-    )
+    cmd = [
+        "ffmpeg", "-y",
+        "-ss", f"{start:.6f}",              # fast seek before -i
+        "-i", str(src_video),
+        "-frames:v", str(n_frames),         # exact frame count, NOT -t duration
+        "-f", "rawvideo",
+        "-pix_fmt", "rgb24",
+        "-vcodec", "rawvideo",
+        "pipe:1",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    frame_bytes = width * height * 3
+    frames: list[np.ndarray] = []
+    try:
+        while True:
+            buf = proc.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            frames.append(np.frombuffer(buf, dtype=np.uint8).reshape(height, width, 3).copy())
+    finally:
+        proc.stdout.close()
+        stderr = proc.stderr.read()
+        proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg decode failed on {src_video} @ start={start:.3f}s:\n{stderr.decode()[:1000]}"
+        )
+    if len(frames) != n_frames:
+        raise RuntimeError(
+            f"decode_episode_frames: expected exactly {n_frames} frames from "
+            f"{src_video} @ start={start:.3f}s, decoded {len(frames)} instead. "
+            f"The source episode may be shorter than claimed, or the start "
+            f"timestamp is wrong — this must be fixed, not silently tolerated "
+            f"(that's exactly how the old pipeline's drift bug went unnoticed)."
+        )
+    return frames
 
 
-def concatenate_clips(clip_list: list[Path], out: Path):
-    """Concatenate MP4 clips in order using ffmpeg concat demuxer."""
-    out.parent.mkdir(parents=True, exist_ok=True)
-    # Write a concat list file
-    list_file = out.parent / "_concat_list.txt"
-    with open(list_file, "w") as f:
-        for clip in clip_list:
-            f.write(f"file '{clip.resolve()}'\n")
-    subprocess.run(
-        ["ffmpeg", "-y",
-         "-f", "concat",
-         "-safe", "0",
-         "-i", str(list_file),
-         "-c:v", "copy",
-         str(out)],
-        check=True,
-        capture_output=True,
-    )
-    list_file.unlink()
+class ContinuousVideoWriter:
+    """
+    Pipe numpy RGB24 frames into ONE ongoing ffmpeg AV1 encode for an entire
+    output dataset's chunk-000/file-000.mp4 — i.e. record_sim_episodes.py's
+    AV1VideoWriter, reused here so augmented datasets are built the same
+    proven way the original REAL/SIM datasets are, with no clip splicing.
+    """
+
+    def __init__(self, path: Path, fps: int = 30, width: int = FRAME_W, height: int = FRAME_H):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            "ffmpeg", "-y",
+            "-f", "rawvideo", "-vcodec", "rawvideo",
+            "-s", f"{width}x{height}",
+            "-pix_fmt", "rgb24",
+            "-r", str(fps),
+            "-i", "pipe:0",
+            "-c:v",     "libsvtav1",
+            "-crf",     "30",
+            "-g",       "2",
+            "-preset",  "12",
+            "-pix_fmt", "yuv420p",
+            str(path),
+        ]
+        self._proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        self._path = path
+        self._n = 0
+
+    def write(self, frame_rgb: np.ndarray):
+        assert frame_rgb.dtype == np.uint8
+        assert frame_rgb.shape == (FRAME_H, FRAME_W, 3), f"Unexpected shape {frame_rgb.shape}"
+        self._proc.stdin.write(frame_rgb.tobytes())
+        self._n += 1
+
+    def close(self) -> bool:
+        _, stderr = self._proc.communicate()
+        rc = self._proc.returncode
+        if rc != 0:
+            print(f"[FFMPEG] ERROR (rc={rc}) encoding {self._path}:\n{stderr.decode()}")
+        else:
+            print(f"[VIDEO] {self._n} frames → {self._path}")
+        return rc == 0
 
 
 # reindex_data_parquet removed — reindexing is now done inline in build_dataset()
@@ -293,9 +393,10 @@ def build_dataset(
     first_info = sources[ep_plan[0][0]][1]
     fps = first_info["fps"]
 
-    # ── Per-episode: extract video clips and copy/reindex data parquets ────────
-    clip_dir = out_dir / "_clips"
-    clip_dir.mkdir()
+    # ── Per-episode: decode video frames straight into one continuous encode,
+    #    and copy/reindex data parquets ──────────────────────────────────────
+    out_vid = out_dir / "videos" / VIDEO_CAM / "chunk-000" / "file-000.mp4"
+    writer = ContinuousVideoWriter(out_vid, fps=fps)
 
     data_tables       = []    # pyarrow Tables, one per new episode
     new_ep_rows       = []    # rows for meta/episodes.parquet
@@ -311,21 +412,16 @@ def build_dataset(
         vid_start = float(src_row[VIDEO_TS_COL]) if VIDEO_TS_COL in src_eps.columns else (orig_idx * n_frames / fps)
         duration  = n_frames / fps
 
-        # Extract video clip — use n_frames (not duration) to avoid off-by-one
-        # on exact 30fps sources where -t n_frames/fps can include a boundary frame.
-        src_vid  = video_path(src_path)
-        clip_out = clip_dir / f"ep_{new_idx:04d}.mp4"
+        # Decode exactly n_frames frames from the source episode and pipe them
+        # straight into the single continuous output encode — no intermediate
+        # re-encoded clip, no concat demuxer, no splice (see module comment
+        # above decode_episode_frames()/ContinuousVideoWriter for why).
+        src_vid = video_path(src_path)
         print(f"  [VIDEO] ep{new_idx:02d} ← {src_key} ep{orig_idx:02d}  "
-              f"start={vid_start:.3f}s  frames={n_frames}  dur≈{duration:.3f}s  → {clip_out.name}")
-        extract_clip(src_vid, vid_start, n_frames, clip_out)
-
-        # Verify the extracted clip has exactly the expected frame count.
-        # If this fires, the timestamps in the output parquet will be wrong.
-        actual_clip_dur = get_video_duration(clip_out)
-        actual_clip_frames = round(actual_clip_dur * fps)
-        if actual_clip_frames != n_frames:
-            print(f"  [WARN] ep{new_idx:02d}: clip has ~{actual_clip_frames} frames "
-                  f"(expected {n_frames}) — PTS timestamps may be misaligned!")
+              f"start={vid_start:.3f}s  frames={n_frames}  dur≈{duration:.3f}s")
+        decoded_frames = decode_episode_frames(src_vid, vid_start, n_frames)
+        for frame in decoded_frames:
+            writer.write(frame)
 
         # Load and reindex frame data for this episode
         ep_df = load_all_episode_data(src_path, orig_idx)
@@ -363,14 +459,78 @@ def build_dataset(
         TO_TS_COL = VIDEO_TS_COL.replace("/from_timestamp", "/to_timestamp")
         from_ts = cumulative_frames / fps
         to_ts   = (cumulative_frames + max(0, n_frames - 1 - TO_TS_VIEWER_BUFFER)) / fps
-        ep_row = {
-            "episode_index": new_idx,
-            "length":        n_frames,
-            VIDEO_TS_COL:    from_ts,
-            TO_TS_COL:       to_ts,
+
+        # 2026-11-05: ROOT CAUSE of every shuffled/reordered dataset's training
+        # failure (double_real, combo, rebuild_real_shuffled_control) while
+        # rebuild_real_control (unshuffled) succeeded despite going through this
+        # exact same code path. dataset_from_index/dataset_to_index are the
+        # GLOBAL flat-dataset frame-index boundaries LeRobot's own
+        # EpisodeAwareSampler (lerobot/datasets/sampler.py) uses to map a
+        # logical sample position to an actual frame index, and that
+        # __getitem__'s action-chunk padding logic uses to decide where an
+        # episode's real data ends. These were NOT in skip_cols, so they fell
+        # through the generic "copy any extra columns from source" loop below
+        # and were copied VERBATIM from each episode's ORIGINAL row in the
+        # SOURCE dataset's own episodes table -- i.e. each episode kept its
+        # OLD position from wherever it used to live (REAL's own native
+        # layout, or whichever prior augmented dataset src_eps came from),
+        # not its NEW position in THIS rebuild's video/data layout.
+        #
+        # When ep_plan preserves source order (NoShuffle, or any identity
+        # permutation), new_idx == orig_idx for every episode, so the stale
+        # copied values happen to still be correct -- this is exactly why
+        # rebuild_real_control worked. The moment episodes get reordered
+        # (double_real's and combo's rng.shuffle(), rebuild_real_shuffled_
+        # control), every episode's sampler boundary silently points at an
+        # unrelated range of the REBUILT video/data (verified directly via
+        # verify_sampler_boundaries.py: new ep00 <- real ep08 reported
+        # dataset_from_index=3924, which is real ep08's OWN original
+        # unshuffled position -- not 0, new ep00's true position here).
+        # EpisodeAwareSampler then samples from a scrambled, overlapping set
+        # of global positions relative to what it intends per logical
+        # episode, and near-boundary queries get a nonsensical, often-already-
+        # "past the end" padding decision -- while each individual ds[idx]
+        # call still returns byte-correct, internally-consistent content for
+        # whatever index actually gets queried, which is exactly why every
+        # earlier per-row/per-frame correctness check in this investigation
+        # came back clean despite training being fundamentally broken.
+        #
+        # Fix: compute these directly from the frame counter, exactly as
+        # from_ts/to_ts are, instead of letting them fall through to the
+        # generic copy loop.
+        dataset_from_index = cumulative_frames
+        dataset_to_index   = cumulative_frames + n_frames
+
+        # Same class of bug, lower current risk: these describe which
+        # chunk/file a row's data/video/meta physically lives in. Our
+        # pipeline always writes everything into a single chunk-000/file-000
+        # (for data, for this camera's video, and for meta/episodes itself),
+        # so forcing 0 here is always correct for what THIS script produces,
+        # regardless of what chunk/file the source happened to report for
+        # its own (possibly differently-laid-out) dataset. Left as a plain
+        # "copy from source" column, this would be silently correct today
+        # (REAL/SIM are small, single-chunk datasets) but just as fragile as
+        # dataset_from_index/dataset_to_index were.
+        chunk_file_cols = {
+            "data/chunk_index": 0, "data/file_index": 0,
+            f"videos/{VIDEO_CAM}/chunk_index": 0, f"videos/{VIDEO_CAM}/file_index": 0,
+            "meta/episodes/chunk_index": 0, "meta/episodes/file_index": 0,
         }
-        # Copy any extra columns from source EXCEPT the timestamp ones we set above
-        skip_cols = {"episode_index", "length", VIDEO_TS_COL, TO_TS_COL}
+
+        ep_row = {
+            "episode_index":      new_idx,
+            "length":             n_frames,
+            VIDEO_TS_COL:         from_ts,
+            TO_TS_COL:            to_ts,
+            "dataset_from_index": dataset_from_index,
+            "dataset_to_index":   dataset_to_index,
+            **chunk_file_cols,
+        }
+        # Copy any extra columns from source EXCEPT the ones we explicitly
+        # recompute above (timestamps, the sampler's own index bounds, and
+        # the chunk/file location columns).
+        skip_cols = {"episode_index", "length", VIDEO_TS_COL, TO_TS_COL,
+                     "dataset_from_index", "dataset_to_index", *chunk_file_cols.keys()}
         for col in src_eps.columns:
             if col not in skip_cols:
                 ep_row[col] = src_row[col]
@@ -379,11 +539,16 @@ def build_dataset(
         cumulative_frames += n_frames
         global_frame_idx += n_frames
 
-    # ── Concatenate video clips ────────────────────────────────────────────────
-    clips_ordered = [clip_dir / f"ep_{i:04d}.mp4" for i in range(len(ep_plan))]
-    out_vid = out_dir / "videos" / VIDEO_CAM / "chunk-000" / "file-000.mp4"
-    print(f"\n  [VIDEO] Concatenating {len(clips_ordered)} clips → {out_vid}")
-    concatenate_clips(clips_ordered, out_vid)
+    # ── Finish the continuous video encode ─────────────────────────────────────
+    ok = writer.close()
+    if not ok:
+        raise RuntimeError(f"Video encode failed for {out_vid} — see ffmpeg stderr above.")
+    if writer._n != global_frame_idx:
+        raise RuntimeError(
+            f"Encoded {writer._n} frames but metadata expects {global_frame_idx} — "
+            f"this should be impossible (every decoded frame is written exactly "
+            f"once); stopping rather than shipping a silently misaligned dataset."
+        )
 
     # ── Write data parquets — single file-000.parquet matching v3 layout ────
     data_dir = out_dir / "data" / "chunk-000"
@@ -422,6 +587,21 @@ def build_dataset(
     new_info["chunks_size"]     = 1000
     new_info["splits"]          = {"train": f"0:{len(ep_plan)}"}
     new_info["dataset_type"]    = "LeRobotDataset"
+    # Force the declared codec to match what ContinuousVideoWriter actually
+    # encoded with (libsvtav1/AV1). The old pipeline left this copied verbatim
+    # from the source's info.json while silently re-encoding to H.264 via
+    # extract_clip() — a latent codec/content mismatch independent of the
+    # frame-drift bug, fixed here defensively now that we touch this code.
+    _codec_fixed = False
+    for key, feat in new_info.get("features", {}).items():
+        if key.startswith("observation.images") and isinstance(feat, dict) and "info" in feat:
+            if isinstance(feat["info"], dict) and "video.codec" in feat["info"]:
+                feat["info"]["video.codec"] = "av1"
+                _codec_fixed = True
+    if not _codec_fixed:
+        print(f"  [META] NOTE: could not find features[*].info['video.codec'] to "
+              f"verify/fix in info.json — check manually that the declared codec "
+              f"matches AV1 (what ContinuousVideoWriter actually encodes).")
     if "tasks" in new_info:
         new_info["tasks"] = {str(k): target["task"] for k in new_info["tasks"]}
     (meta_dir / "info.json").write_text(json.dumps(new_info, indent=2))
@@ -439,35 +619,86 @@ def build_dataset(
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(src_file, dst)
 
-    # ── Clean up clips ────────────────────────────────────────────────────────
-    shutil.rmtree(clip_dir)
-
     print(f"\n  ✓ Dataset built at {out_dir}")
 
     # ── Upload to HuggingFace ─────────────────────────────────────────────────
     if not dry_run:
-        print(f"  [HF] Uploading {repo_id} …")
-        api = HfApi()
-        # Delete and recreate the repo so the upload is never skipped due to
-        # "no files have been modified" — the HF SDK compares file hashes and
-        # silently skips commits when bytes are identical to the previous version.
-        # A fresh repo guarantees the new parquet/video always lands.
-        try:
-            api.delete_repo(repo_id=repo_id, repo_type="dataset", missing_ok=True)
-            print(f"  [HF] Deleted existing repo, recreating fresh …")
-        except Exception:
-            pass
-        api.create_repo(repo_id=repo_id, repo_type="dataset")
-        api.upload_folder(
-            folder_path=str(out_dir),
-            repo_id=repo_id,
-            repo_type="dataset",
-        )
-        print(f"  [HF] ✓ Uploaded → https://huggingface.co/datasets/{repo_id}")
+        upload_to_hf(repo_id, out_dir)
     else:
         print(f"  [DRY RUN] Skipping upload for {repo_id}")
 
     return out_dir
+
+
+def upload_to_hf(repo_id: str, out_dir: Path):
+    """
+    Delete + recreate the HF dataset repo and upload out_dir's contents.
+
+    Each Hub call is wrapped in with_retries() — create_repo/upload_folder
+    occasionally hang and read-time-out (httpx.ReadTimeout) on a slow or
+    flaky connection (a VPN in the path is a common cause). A local build
+    that already succeeded (out_dir exists and is complete) should not be
+    thrown away just because the upload step hiccuped — rerun with
+    --upload-only to retry just this part without rebuilding.
+    """
+    print(f"  [HF] Uploading {repo_id} …")
+    api = HfApi()
+    # Delete and recreate the repo so the upload is never skipped due to
+    # "no files have been modified" — the HF SDK compares file hashes and
+    # silently skips commits when bytes are identical to the previous version.
+    # A fresh repo guarantees the new parquet/video always lands.
+    try:
+        with_retries(
+            lambda: api.delete_repo(repo_id=repo_id, repo_type="dataset", missing_ok=True),
+            what=f"delete_repo({repo_id})",
+        )
+        print(f"  [HF] Deleted existing repo, recreating fresh …")
+    except Exception as e:
+        print(f"  [HF] delete_repo failed, continuing anyway: {e!r}")
+    with_retries(
+        lambda: api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True),
+        what=f"create_repo({repo_id})",
+    )
+    with_retries(
+        lambda: api.upload_folder(
+            folder_path=str(out_dir),
+            repo_id=repo_id,
+            repo_type="dataset",
+        ),
+        what=f"upload_folder({repo_id})",
+        tries=5,
+        base_delay=10.0,
+    )
+    print(f"  [HF] ✓ Uploaded → https://huggingface.co/datasets/{repo_id}")
+
+    # ── Create the codebase-version branch ────────────────────────────────────
+    # lerobot-train (and the hub viewer) resolve a dataset's revision by
+    # looking for a branch named after meta/info.json's "codebase_version"
+    # (e.g. "v3.0") — this is what LeRobotDataset's own push_to_hub() creates
+    # automatically when you record a dataset normally. Because this script
+    # pushes with a plain HfApi().upload_folder() (only "main" is ever
+    # created), a dataset built here has no such branch, which makes
+    # lerobot-train's get_safe_version() fail to find a compatible revision.
+    # Creating it here from the commit we just pushed fixes that.
+    info_path = out_dir / "meta" / "info.json"
+    version_branch = None
+    if info_path.exists():
+        try:
+            version_branch = json.loads(info_path.read_text()).get("codebase_version")
+        except Exception as e:
+            print(f"  [HF] Could not read codebase_version from {info_path}: {e!r}")
+    if version_branch:
+        with_retries(
+            lambda: api.create_branch(
+                repo_id=repo_id, branch=version_branch, repo_type="dataset", exist_ok=True
+            ),
+            what=f"create_branch({repo_id}, {version_branch})",
+        )
+        print(f"  [HF] Created/updated version branch '{version_branch}'")
+    else:
+        print(f"  [HF] WARNING: no codebase_version found in {info_path} — "
+              f"skipping version-branch creation; lerobot-train may fail to "
+              f"resolve a revision for this dataset.")
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
@@ -482,6 +713,11 @@ def main():
     parser.add_argument("--target",   type=str, default="all",
                         choices=["all", "real", "sim", "combo"],
                         help="Which dataset to build: real | sim | combo | all (default: all)")
+    parser.add_argument("--upload-only", action="store_true",
+                        help="Skip rebuilding — just (re)upload the already-built "
+                             "folder(s) under --out-dir for the selected --target. "
+                             "Use this to retry after an upload-step failure "
+                             "(e.g. a Hub API timeout) without redoing the ffmpeg work.")
     args = parser.parse_args()
 
     print(f"\n{'='*70}")
@@ -495,6 +731,26 @@ def main():
     else:
         idx = target_map[args.target]
         selected = [(idx, TARGETS[idx])]
+
+    # ── --upload-only: skip straight to uploading already-built folders ───────
+    if args.upload_only:
+        if args.dry_run:
+            raise SystemExit("--upload-only and --dry-run are mutually exclusive")
+        out_root = Path(args.out_dir)
+        for _, target in selected:
+            repo_id = target["repo_id"]
+            out_dir = out_root / repo_id.replace("/", "__")
+            if not out_dir.exists():
+                raise SystemExit(
+                    f"--upload-only: no built dataset found at {out_dir}\n"
+                    "Run without --upload-only first to build it."
+                )
+            upload_to_hf(repo_id, out_dir)
+            print(f"    hub:   https://huggingface.co/datasets/{repo_id}")
+        print(f"\n{'='*70}")
+        print("  Upload-only run complete!")
+        print(f"{'='*70}\n")
+        return
 
     # ── Determine which sources are actually needed ───────────────────────────
     needed_sources = set()
