@@ -105,6 +105,11 @@ JOINT_NAMES  = [
     "wrist_flex.pos",   "wrist_roll.pos",    "gripper.pos",
 ]
 TASK_INDEX   = 0
+# Observation-manager term holding live joint positions (radians) in the
+# 'policy' group.  Printed/verified on the very first recorded frame — see
+# the [STATE-CHECK] debug print below.  If your env config uses a different
+# term name, update this constant.
+JOINT_POS_OBS_KEY = "joint_pos_obs"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -395,6 +400,39 @@ def capture_frame(obs: dict) -> np.ndarray | None:
         return None
 
 
+def get_sim_observation_state(obs: dict, robot_iface: "LeRobotSO101Interface",
+                               row_fallback: list) -> list[float]:
+    """Recover the SIM robot's ACTUAL joint state after env.step(), converted
+    back into the real-robot degree/percent convention used by observation.state.
+
+    THIS IS THE FIX for the proprioception-recording bug: previously this
+    field was copied verbatim from the source REAL dataset row regardless of
+    what the simulated robot actually did. obs['policy'][JOINT_POS_OBS_KEY]
+    is the live Isaac Lab joint position (radians) for this env, taken AFTER
+    physics stepped — i.e. what the robot really achieved, not what was
+    commanded. We invert it through the same mapping used to drive the robot
+    (robot_iface.get_raw_actions_from_radians), so it lands in the same units
+    as the REAL dataset's observation.state.
+
+    Falls back to the old (buggy) REAL-row-copy behavior — with a loud
+    warning — if the observation key isn't found, so a key-name mismatch
+    fails loudly instead of silently corrupting the whole recording run.
+    """
+    try:
+        sim_joint_pos_rad = obs["policy"][JOINT_POS_OBS_KEY]
+        if sim_joint_pos_rad.ndim > 1:
+            sim_joint_pos_rad = sim_joint_pos_rad[0]   # strip batch dim -> (6,)
+        sim_state = robot_iface.get_raw_actions_from_radians(sim_joint_pos_rad)
+        return [float(v) for v in sim_state.cpu().tolist()]
+    except Exception as e:
+        print(f"[STATE] WARNING: could not read live sim joint state via "
+              f"obs['policy']['{JOINT_POS_OBS_KEY}'] ({e}). "
+              f"Falling back to REAL row — observation.state will be WRONG "
+              f"for this frame. Check obs['policy'].keys() and update "
+              f"JOINT_POS_OBS_KEY if the term name differs.")
+        return list(map(float, row_fallback))
+
+
 def print_camera_pose(env):
     """Diagnostic: print camera world position so we can verify it's aimed at the robot."""
     try:
@@ -601,15 +639,16 @@ def detect_cylinder_in_real(real_root, episode_idx):
                     cup_py = int(Mc["m01"] / Mc["m00"])
                     cup_bx, cup_by, cup_bw, cup_bh = cv2.boundingRect(cc)
                     cup_bx += _dil; cup_by += _dil; cup_bw -= 2 * _dil; cup_bh -= 2 * _dil
-                    _cup_off_px = round(4.5 * 9.6)  # 43 px
+                    _cup_x_off_px = round(3.0 * 9.6)  # was 4.5cm; tuned 2026-11-18
+                    _cup_y_off_px = round(4.0 * 9.6)  # was 4.5cm; tuned 2026-11-18
                     if cup_py < 240:
                         _cup_anchor_col, _cup_anchor_row = cup_bx, cup_by + cup_bh  # BL
-                        _cup_corr_col = _cup_anchor_col + _cup_off_px
-                        _cup_corr_row = _cup_anchor_row - _cup_off_px
+                        _cup_corr_col = _cup_anchor_col + _cup_x_off_px
+                        _cup_corr_row = _cup_anchor_row - _cup_y_off_px
                     else:
                         _cup_anchor_col, _cup_anchor_row = cup_bx, cup_by           # UL
-                        _cup_corr_col = _cup_anchor_col + _cup_off_px
-                        _cup_corr_row = _cup_anchor_row + _cup_off_px
+                        _cup_corr_col = _cup_anchor_col + _cup_x_off_px
+                        _cup_corr_row = _cup_anchor_row + _cup_y_off_px
                     cup_wx, cup_wy = _pix2world(_cup_corr_col, _cup_corr_row)
                     print(f"[REAL] Cup world: ({cup_wx:+.4f}, {cup_wy:.4f}) m  [parallax-corrected]")
     except Exception as _cup_e:
@@ -708,41 +747,72 @@ def place_cylinder_at_coords(env, wx, wy):
 def place_cup_at_coords(env, wx, wy):
     """
     Move the SIM target cup to real-world coords (wx, wy).
-    Mirrors place_cylinder_at_coords() but targets scene["target"] at z=0.060.
+
+    Ported 2026-12-09 from replay_episodes.py's (already-fixed) version —
+    this function had regressed to two bugs replay_episodes.py already
+    diagnosed and fixed independently:
+
+      1. z=0.035, not 0.060.  StackerCup_2.usdc's mesh origin sits at the
+         cup's BASE (USD Extent minZ ≈ -0.0002, maxZ ≈ +0.0468), not at
+         mid-height like the cylinder's does.  0.060 floated the cup
+         ~2.5cm above the mat on every placement.
+
+      2. Identity quaternion written as (qx,qy,qz,qw) = (0,0,0,1), not
+         (qw,qx,qy,qz) = (1,0,0,0).  write_root_link_pose_to_sim's pose
+         tensor's last four values are actually consumed in
+         (qx,qy,qz,qw) order, so the old (1,0,0,0) value was silently
+         writing a 180° rotation (about X) on every single placement —
+         exactly what makes an upright cup render as a flat disk from
+         directly overhead, which is the symptom Ted reported.
+
+      3. No write_root_com_velocity_to_sim() call.  The target/"cup" is a
+         KINEMATIC rigid body (disable_gravity=True, kinematic_enabled=True
+         in cylinder_to_target_env_cfg.py), so its pose is always fully
+         scripted by this function — it has no PhysX-tracked velocity of
+         its own to set, and PxRigidDynamic::setLinearVelocity/
+         setAngularVelocity flatly refuse to run on a kinematic body
+         ("Body must be non-kinematic!").  That refusal is exactly the
+         pair of omni.physx.plugin errors spamming the log on every single
+         cup placement — this function used to call that velocity write
+         (mirroring place_cylinder_at_coords, which IS a dynamic body and
+         genuinely needs it); the cup placement never did and never should.
     """
     import warnings as _w
     from pxr import UsdGeom, Gf
     import omni.usd
 
     _ix, _iy = real_world_to_isaac(wx, wy)
-    xyz    = (_ix, _iy, 0.060)
+    xyz    = (_ix, _iy, 0.035)
     device = env.unwrapped.device
     obj    = env.unwrapped.scene["target"]
 
-    pose_t = torch.tensor([[_ix, _iy, 0.060, 1.0, 0.0, 0.0, 0.0]],
+    pose_t = torch.tensor([[_ix, _iy, 0.035, 0.0, 0.0, 0.0, 1.0]],
                           dtype=torch.float32, device=device)
-    vel_t  = torch.zeros(1, 6, dtype=torch.float32, device=device)
 
     physx_ok = False
     try:
         obj.write_root_link_pose_to_sim(pose_t)
-        obj.write_root_com_velocity_to_sim(vel_t)
         physx_ok = True
-        print(f"[CUP] PhysX (4.x API) → Isaac=({_ix:+.4f}, {_iy:.4f}, 0.060)")
+        print(f"[CUP] PhysX (4.x API) → Isaac=({_ix:+.4f}, {_iy:.4f}, 0.035)")
     except Exception as _pe:
         try:
             with _w.catch_warnings():
                 _w.simplefilter("ignore", DeprecationWarning)
                 state = obj.data.root_state_w.clone()
-                state[:, :3]  = torch.tensor([[_ix, _iy, 0.060]], dtype=torch.float32, device=device)
-                state[:, 3:7] = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device)
-                state[:, 7:]  = 0.0
+                state[:, :3]  = torch.tensor([[_ix, _iy, 0.035]], dtype=torch.float32, device=device)
+                state[:, 3:7] = torch.tensor([[0.0, 0.0, 0.0, 1.0]], device=device)
+                # NOTE: velocity half of root_state_w is left as whatever it
+                # already held rather than zeroed — same kinematic-body
+                # reasoning as above; this legacy combined pose+velocity API
+                # may still log the same benign "must be non-kinematic"
+                # warning for the velocity half, safe to ignore.
                 obj.write_root_state_to_sim(state)
             physx_ok = True
-            print(f"[CUP] PhysX (legacy API) → Isaac=({_ix:+.4f}, {_iy:.4f}, 0.060)")
+            print(f"[CUP] PhysX (legacy API) → Isaac=({_ix:+.4f}, {_iy:.4f}, 0.035)")
         except Exception as _pe2:
             print(f"[CUP] All PhysX APIs failed: {_pe2}")
 
+    # ── USD authored translate (keeps RTX render in sync) ────────────────────
     stage = omni.usd.get_context().get_stage()
     try:
         with _w.catch_warnings():
@@ -762,7 +832,7 @@ def place_cup_at_coords(env, wx, wy):
         if t_op is None:
             t_op = xf.AddTranslateOp()
         t_op.Set(Gf.Vec3d(*xyz))
-        print(f"[CUP] USD translate → {prim_path}  Isaac=({_ix:+.4f}, {_iy:.4f}, 0.060)")
+        print(f"[CUP] USD translate → {prim_path}  Isaac=({_ix:+.4f}, {_iy:.4f}, 0.035)")
     else:
         print(f"[CUP] WARNING: target prim not found at {prim_path}")
 
@@ -850,7 +920,7 @@ def main():
             for t in ("xformOp:translate", "xformOp:translation"):
                 if t in ops:
                     ops[t].Set(Gf.Vec3d(float(_cp[0]), float(_cp[1]), float(_cp[2]))); break
-            # Rotation: _cam_cfg.offset.rot is scipy [x,y,z,w]; Gf.Quatd(w,x,y,z)
+            # Rotation: _cam_cfg.offset.rot is scipy [x,y,z,w]; Gf.Quatd takes (w,x,y,z)
             _rot = env_cfg.scene.camera_overhead.offset.rot
             qx, qy, qz, qw = float(_rot[0]), float(_rot[1]), float(_rot[2]), float(_rot[3])
             print(f"[CAM] USD prim rot: Gf.Quatd(w={qw:.5f}, x={qx:.5f}, y={qy:.5f}, z={qz:.5f})")
@@ -861,6 +931,28 @@ def main():
                 ops["xformOp:rotateXYZ"].Set(Gf.Vec3f(0.0, 0.0, 180.0))
             simulation_app.update()
             print(f"[CAM] USD camera prim set at {_CAM_PATH}")
+
+            # ── Point the active viewport (and the WebRTC livestream) at this
+            # camera.  Setting the USD prim's own translate/orient (above)
+            # only moves CameraOverhead itself — it does NOT change which
+            # camera the viewport is actually looking through.  Without this
+            # step the livestream kept showing the default "Perspective"
+            # camera even though CameraOverhead was correctly positioned —
+            # exactly the "starts from perspective, not the camera viewpoint"
+            # symptom.  replay_episodes.py's configure_overhead_camera() does
+            # this same step via omni.kit.viewport.utility; it was missing
+            # here, which is why the two scripts' viewport behavior diverged.
+            try:
+                import omni.kit.viewport.utility as vp_util
+                vp = vp_util.get_active_viewport()
+                vp.camera_path = _CAM_PATH
+                try:
+                    vp.set_texture_resolution((640, 480))
+                except Exception as _vpe:
+                    print(f"[CAM] set_texture_resolution failed: {_vpe}")
+                print(f"[CAM] Viewport → {_CAM_PATH}")
+            except Exception as _vp_e:
+                print(f"[CAM] Viewport camera_path assignment failed (continuing): {_vp_e}")
         else:
             print(f"[CAM] WARNING: {_CAM_PATH} not found in stage")
     except Exception as _cam_e:
@@ -916,6 +1008,7 @@ def main():
     all_rows:     list[dict] = []
     episode_meta: list[dict] = []
     global_index  = 0
+    _state_key_checked = False   # print obs["policy"].keys() once, for sanity
 
     # Build chunk groups: {chunk_idx: [ep_idx, ...]}
     chunk_groups: dict[int, list[int]] = {}
@@ -1004,6 +1097,27 @@ def main():
                 if frame_rgb is None:
                     frame_rgb = np.zeros((IMG_H, IMG_W, 3), dtype=np.uint8)
 
+                # ── FIX: recover what the SIM robot actually did ─────────────
+                # Previously this just copied row["observation.state"] from
+                # the REAL dataset verbatim — meaning the recorded state never
+                # reflected the simulated robot's real behavior. Now we pull
+                # the live post-step joint state out of `obs` and convert it
+                # back into the same units as the REAL dataset.
+                if not _state_key_checked:
+                    try:
+                        print(f"[STATE-CHECK] obs['policy'].keys() = "
+                              f"{list(obs['policy'].keys())}  "
+                              f"(using '{JOINT_POS_OBS_KEY}' for proprioception — "
+                              f"verify this is correct before trusting the output)")
+                    except Exception as _k_e:
+                        print(f"[STATE-CHECK] Could not list obs['policy'].keys(): {_k_e}")
+                    _state_key_checked = True
+
+                sim_observation_state = get_sim_observation_state(
+                    obs, robot_iface, row["observation.state"]
+                )
+                # ─────────────────────────────────────────────────────────────
+
                 # ── Debug: save first recorded frame of first episode as PNG ─
                 if ep_idx == episode_indices[0] and recorded == 0:
                     import imageio
@@ -1018,7 +1132,7 @@ def main():
 
                 ep_rows.append({
                     "action":            list(map(float, row["action"])),
-                    "observation.state": list(map(float, row["observation.state"])),
+                    "observation.state": sim_observation_state,
                     "timestamp":         float(recorded) / FPS,
                     "frame_index":       int(recorded),
                     "episode_index":     int(ep_idx),

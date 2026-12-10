@@ -40,6 +40,13 @@ Usage:
 Outputs (written to ~/so101-sim-project/):
     debug_real_ep{N}_cylinder.png   — real frame annotated with detected cylinder + cup blobs
     debug_sim_ep{N}_marker.png      — SIM frame annotated with mat overlay, coord grid, origin marker
+    debug_sim_ep{N}_step005.png     — SIM frame after replaying 5 frames (early settle check)
+    debug_sim_ep{N}_last.png        — SIM frame after the LAST replayed frame. Added 2026-11-19
+                                       specifically to test run-to-run determinism: replay the same
+                                       episode (fixed, pre-recorded actions — no policy involved)
+                                       multiple times and diff this file across runs. If it's not
+                                       bit-identical every time, Isaac Lab/PhysX itself is not fully
+                                       reproducible, independent of anything a policy does.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 COORDINATE SPACES  (read this first — the rest of the file won't make sense without it)
@@ -456,15 +463,16 @@ def detect_cylinder_in_real(real_root, episode_idx):
                     # ── Parallax correction: anchor corner + 9.6 px/cm offset ──────────
                     # Top half    (cup_py < 240):  BL corner, +4.5 cm col, -4.5 cm row
                     # Bottom half (cup_py >= 240): UL corner, +4.5 cm col, +4.5 cm row
-                    _cup_off_px = round(4.5 * 9.6)  # 43 px
+                    _cup_x_off_px = round(3.0 * 9.6)  # was 4.5cm; tuned 2026-11-18
+                    _cup_y_off_px = round(4.0 * 9.6)  # was 4.5cm; tuned 2026-11-18
                     if cup_py < 240:
                         _cup_anchor_col, _cup_anchor_row = cup_bx, cup_by + cup_bh  # BL
-                        _cup_corr_col = _cup_anchor_col + _cup_off_px
-                        _cup_corr_row = _cup_anchor_row - _cup_off_px
+                        _cup_corr_col = _cup_anchor_col + _cup_x_off_px
+                        _cup_corr_row = _cup_anchor_row - _cup_y_off_px
                     else:
                         _cup_anchor_col, _cup_anchor_row = cup_bx, cup_by           # UL
-                        _cup_corr_col = _cup_anchor_col + _cup_off_px
-                        _cup_corr_row = _cup_anchor_row + _cup_off_px
+                        _cup_corr_col = _cup_anchor_col + _cup_x_off_px
+                        _cup_corr_row = _cup_anchor_row + _cup_y_off_px
                     cup_wx, cup_wy = _pix2world(_cup_corr_col, _cup_corr_row)
                     print(f"[REAL] Cup anchor pixel:    ({_cup_anchor_col},{_cup_anchor_row})  corrected pixel: ({_cup_corr_col},{_cup_corr_row})")
                     print(f"[REAL] Cup world coords:    ({cup_wx:+.4f}, {cup_wy:.4f})  metres  [parallax-corrected]")
@@ -576,9 +584,10 @@ def save_annotated_real(frame_bgr, px, py, wx, wy, episode_idx,
     # Top half:    BL anchor → +43px col, -43px row
     # Bottom half: UL anchor → +43px col, +43px row
     if cup_bx is not None and cup_py is not None:
-        _cup_off = round(4.5 * 9.6)  # 43 px
-        _cup_cx = _cup_ax + _cup_off
-        _cup_cy = _cup_ay - _cup_off if cup_py < 240 else _cup_ay + _cup_off
+        _cup_x_off = round(3.0 * 9.6)  # was 4.5cm; tuned 2026-11-18 (match detect_cylinder_in_real)
+        _cup_y_off = round(4.0 * 9.6)  # was 4.5cm; tuned 2026-11-18 (match detect_cylinder_in_real)
+        _cup_cx = _cup_ax + _cup_x_off
+        _cup_cy = _cup_ay - _cup_y_off if cup_py < 240 else _cup_ay + _cup_y_off
         _s2 = 7
         cv2.line(out, (_cup_cx-_s2, _cup_cy),     (_cup_cx+_s2, _cup_cy),     (255,255,255), 2, cv2.LINE_AA)
         cv2.line(out, (_cup_cx,     _cup_cy-_s2), (_cup_cx,     _cup_cy+_s2), (255,255,255), 2, cv2.LINE_AA)
@@ -915,15 +924,24 @@ def place_cylinder_at_coords(env, wx, wy):
 def place_cup_at_coords(env, wx, wy):
     """
     Move the SIM target cup to the detected real-world coordinates.
-    Mirrors place_cylinder_at_coords() but targets scene["target"] at z=0.060
-    (the cup sits slightly higher than the cylinder).
+    Mirrors place_cylinder_at_coords() but targets scene["target"].
+
+    z=0.035 matches TABLE_Z. StackerCup_2.usdc's mesh origin sits at the
+    cup's BASE (USD Extent confirmed minZ ≈ -0.0002, maxZ ≈ +0.0468 — a
+    ~0.047m tall mesh with its origin essentially at the floor of the cup,
+    not at mid-height). The previous value here, 0.060, was tuned under the
+    wrong assumption (by analogy with the pick-and-place cylinder, whose
+    own origin IS at its vertical center) that the cup's origin was at
+    mid-height too; that put the cup floating ~2.5cm above the mat on every
+    placement. Resting the base exactly on the table only needs
+    TABLE_Z - minZ ≈ 0.035 - (-0.0002) ≈ 0.0352, which rounds to 0.035.
     """
     import warnings as _w
     from pxr import UsdGeom, Gf
     import omni.usd
 
     _ix, _iy = real_world_to_isaac(wx, wy)
-    xyz    = (_ix, _iy, 0.060)
+    xyz    = (_ix, _iy, 0.035)
     device = env.unwrapped.device
     obj    = env.unwrapped.scene["target"]
 
@@ -937,27 +955,58 @@ def place_cup_at_coords(env, wx, wy):
     print(f"[CUP] Cup before placement: Isaac=({before[0]:+.4f}, {before[1]:.4f}, {before[2]:.4f})")
 
     # ── Pose tensor: identity quaternion = upright orientation ───────────────
-    pose_t = torch.tensor([[_ix, _iy, 0.060, 1.0, 0.0, 0.0, 0.0]],
+    # DIAGNOSTIC TEST (StackerCup_2 "upside down" investigation): this was
+    # [1.0, 0.0, 0.0, 0.0] on the assumption that write_root_link_pose_to_sim
+    # consumes the last 4 values as (qw, qx, qy, qz). The old flat Cup.usd
+    # decal and the rotationally-symmetric cylinder would look identical
+    # either way, so a wrong convention here would have been completely
+    # invisible until now. [0.0, 0.0, 0.0, 1.0] is the true identity
+    # quaternion under the OTHER common convention, (qx, qy, qz, qw) — if
+    # the API actually expects that order, the old value was silently
+    # writing a 180 deg rotation (about X) every single placement call,
+    # which exactly matches the observed "cup is upside down" symptom and
+    # would explain why it was identical whether or not the scene config's
+    # own init_state.rot was flipped (this per-frame write overrides it
+    # regardless). If this does NOT fix it, revert to [1.0, 0.0, 0.0, 0.0]
+    # and look elsewhere (e.g. export-time up-axis metadata).
+    pose_t = torch.tensor([[_ix, _iy, 0.035, 0.0, 0.0, 0.0, 1.0]],
                           dtype=torch.float32, device=device)
-    vel_t  = torch.zeros(1, 6, dtype=torch.float32, device=device)
+    # (No vel_t here — see the kinematic-body note just below for why.)
 
+    # Target ("cup") is a KINEMATIC rigid body — RigidBodyPropertiesCfg(
+    # disable_gravity=True, kinematic_enabled=True) in
+    # cylinder_to_target_env_cfg.py, added alongside the orientation fix so the
+    # cup is immune to collision-response forces, since its pose is always
+    # fully scripted by this function anyway. A kinematic body's motion comes
+    # ONLY from these pose writes — it has no PhysX-tracked velocity of its own
+    # to set, and PxRigidDynamic::setLinearVelocity/setAngularVelocity flatly
+    # refuse to run on one ("Body must be non-kinematic!", logged as a visible
+    # on-screen error toast in Isaac Sim — benign, since the pose write is what
+    # actually places the cup, but noisy). So write_root_com_velocity_to_sim()
+    # is skipped entirely for the cup, unlike place_cylinder_at_coords() above
+    # (the cylinder is a normal dynamic body, so its velocity write is real and
+    # needed there).
     physx_ok = False
     try:
         obj.write_root_link_pose_to_sim(pose_t)
-        obj.write_root_com_velocity_to_sim(vel_t)
         physx_ok = True
-        print(f"[CUP] PhysX placement (4.x API) → Isaac=({_ix:+.4f}, {_iy:.4f}, 0.060)")
+        print(f"[CUP] PhysX placement (4.x API) → Isaac=({_ix:+.4f}, {_iy:.4f}, 0.035)")
     except Exception as _pe:
         try:
             with _w.catch_warnings():
                 _w.simplefilter("ignore", DeprecationWarning)
                 state = obj.data.root_state_w.clone()
-                state[:, :3]  = torch.tensor([[_ix, _iy, 0.060]], dtype=torch.float32, device=device)
-                state[:, 3:7] = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device)
-                state[:, 7:]  = 0.0
+                state[:, :3]  = torch.tensor([[_ix, _iy, 0.035]], dtype=torch.float32, device=device)
+                state[:, 3:7] = torch.tensor([[0.0, 0.0, 0.0, 1.0]], device=device)  # see note above
+                # NOTE: state[:, 7:] (velocity) is left as whatever
+                # root_state_w already held rather than zeroed — same
+                # kinematic-body reasoning as above; writing it through this
+                # legacy combined pose+velocity API may still log the same
+                # benign "must be non-kinematic" warning for the velocity
+                # half of the write, which is fine to ignore.
                 obj.write_root_state_to_sim(state)
             physx_ok = True
-            print(f"[CUP] PhysX placement (legacy API) → Isaac=({_ix:+.4f}, {_iy:.4f}, 0.060)")
+            print(f"[CUP] PhysX placement (legacy API) → Isaac=({_ix:+.4f}, {_iy:.4f}, 0.035)")
         except Exception as _pe2:
             print(f"[CUP] All PhysX APIs failed: {_pe2}")
 
@@ -984,7 +1033,7 @@ def place_cup_at_coords(env, wx, wy):
         if t_op is None:
             t_op = xf.AddTranslateOp()
         t_op.Set(Gf.Vec3d(*xyz))
-        print(f"[CUP] USD translate → {prim_path}  Isaac=({_ix:+.4f}, {_iy:.4f}, 0.060)")
+        print(f"[CUP] USD translate → {prim_path}  Isaac=({_ix:+.4f}, {_iy:.4f}, 0.035)")
     else:
         print(f"[CUP] WARNING: prim not found at {prim_path}")
 
@@ -996,7 +1045,7 @@ def place_cup_at_coords(env, wx, wy):
         except AttributeError:
             after = obj.data.root_state_w[0, :3].tolist()
     print(f"[CUP] Cup after placement:  Isaac=({after[0]:+.4f}, {after[1]:.4f}, {after[2]:.4f})")
-    exp = (_ix, _iy, 0.060)
+    exp = (_ix, _iy, 0.035)
     ok  = all(abs(after[i] - exp[i]) < 0.005 for i in range(3))
     print(f"[CUP] Position accepted by PhysX: {'YES ✓' if ok else 'NO — cup did NOT move, check API'}")
 
@@ -1354,7 +1403,7 @@ def annotate_and_save_sim(rgb_frame, wx, wy, path_out, label_tag="", isaac_pos=N
 
             # Project actual Isaac position → SIM pixel for circle placement
             _cup_proj_pos = cup_isaac_pos if cup_isaac_pos is not None else cup_pos
-            _cz = float(_cup_proj_pos[2]) if len(_cup_proj_pos) > 2 else 0.060
+            _cz = float(_cup_proj_pos[2]) if len(_cup_proj_pos) > 2 else 0.035
             _cproj = project_isaac_3d_to_sim_pixel(
                 [float(_cup_proj_pos[0]), float(_cup_proj_pos[1]), _cz], env)
             if _cproj is not None:
@@ -1861,6 +1910,32 @@ def main():
         print(f"[SIM] Robot recolour failed (continuing): {_rc_e}")
         _tb_rc.print_exc()
 
+    # ── Disable shadows cast by side_light ────────────────────────────────────
+    # Added 2026-12-04: side_light (the DistantLight in cylinder_to_target_env_cfg.py
+    # giving the cylinder its light-sides/dark-top look) was also casting a
+    # visible shadow from the robot arm onto the cylinder — something the REAL
+    # dataset doesn't show, and Ted suspected it was throwing off the ACT
+    # policy's aim. Ted found the fix empirically in the Isaac Sim GUI:
+    # selecting the light and unchecking "Shadow Link Include Root" (Property
+    # panel → Light → Shadow Link) removes every shadow that light casts,
+    # instantly, while its direct illumination (the effect we actually want)
+    # is completely untouched — Light Link stays on, only Shadow Link is
+    # emptied. This reproduces that exact toggle in code via Usd.CollectionAPI,
+    # applied to the "shadowLink" collection UsdLux defines on light prims.
+    try:
+        from pxr import Usd as _Usd_shadow
+        _side_light_path = "/World/envs/env_0/SideLight"
+        _side_light_prim = stage.GetPrimAtPath(_side_light_path)
+        if _side_light_prim.IsValid():
+            _shadow_link = _Usd_shadow.CollectionAPI.Apply(_side_light_prim, "shadowLink")
+            _shadow_link.CreateIncludeRootAttr().Set(False)
+            print(f"[SHADOW] Disabled shadow casting for {_side_light_path} "
+                  f"(shadowLink includeRoot=False)")
+        else:
+            print(f"[SHADOW] WARNING: no prim at {_side_light_path} — side_light shadows left on")
+    except Exception as _shadow_e:
+        print(f"[SHADOW] Disabling side_light shadows failed (continuing): {_shadow_e}")
+
     # ── Check cylinder kinematic status ──────────────────────────────────────
     # Kinematic = USD/Fabric path only (tensor API won't move it).
     # Dynamic   = tensor API should work; failure is a flush/sync issue.
@@ -1886,7 +1961,7 @@ def main():
     # so _cup_isaac is always defined for the annotation calls below.
     if cup_wx is not None and cup_wy is not None:
         _ci_x, _ci_y = real_world_to_isaac(cup_wx, cup_wy)
-        _cup_isaac = (_ci_x, _ci_y, 0.060)
+        _cup_isaac = (_ci_x, _ci_y, 0.035)
     else:
         _cup_isaac = None
 
@@ -1946,11 +2021,18 @@ def main():
     # Without scene.update(), data.output still holds the INITIAL scene frame
     # (from before env.reset()), regardless of how many times sim.render() runs.
     print("\n[SIM] Flushing render pipeline …")
-    simulation_app.update()   # let Kit compose the USD stage with new cylinder translate
-    env.unwrapped.sim.render()
-    simulation_app.update()
-    env.unwrapped.sim.render()
-    simulation_app.update()
+    # Extra warm-up passes (was a fixed 2 render / 3 update sequence) to give
+    # the RTX renderer time to finish asynchronous material/shader compilation
+    # for the StackerCups target mesh -- without this, the cup rendered as an
+    # undetailed/incomplete shape (looked like a plain solid cylinder, no
+    # visible hollow interior) for nearly the whole replay, only resolving
+    # correctly right near the end of a ~480-frame episode. Still using only
+    # simulation_app.update() + sim.render() (never scene.update()) here, to
+    # avoid the physics-step drift noted below.
+    _N_WARMUP_PASSES = 40  # bump further if the cup still looks undetailed early on
+    for _ in range(_N_WARMUP_PASSES):
+        simulation_app.update()   # let Kit compose the USD stage with new cylinder translate
+        env.unwrapped.sim.render()
     # NOTE: scene.update() is intentionally omitted here.
     # Calling scene.update() after place_cylinder_at_coords() runs a full physics
     # step with residual non-deterministic state from the reset_cylinder_position
@@ -2043,10 +2125,24 @@ def main():
                                   placement_pos=_placement_isaac,
                                   cup_pos=_cup_isaac,
                                   cup_world=_cup_world)
+        # Last replayed frame — the "and at the LAST replay step" half of the
+        # comment above was never actually implemented until now (2026-11-19).
+        # Added specifically to test run-to-run determinism: this is a fixed,
+        # pre-recorded action sequence with no policy involved, so if THIS file
+        # differs across repeated runs of the same episode, the variability is
+        # coming from Isaac Lab/PhysX itself, not from any policy.
+        if frame_idx == _n_replay - 1:
+            _capture_and_annotate(env, wx, wy, episode_idx,
+                                  label="last-frame",
+                                  suffix=f"debug_sim_ep{episode_idx:03d}_last.png",
+                                  placement_pos=_placement_isaac,
+                                  cup_pos=_cup_isaac,
+                                  cup_world=_cup_world)
 
     print("\n── DONE ─────────────────────────────────────────────────────")
     print(f"  REAL      : {OUT_DIR}/debug_real_ep{episode_idx:03d}_cylinder.png")
     print(f"  SIM step5   : {OUT_DIR}/debug_sim_ep{episode_idx:03d}_step005.png")
+    print(f"  SIM last    : {OUT_DIR}/debug_sim_ep{episode_idx:03d}_last.png")
     print("White diamond   = Isaac (0,0,0) origin marker (SHOW_ORIGIN_MARKER).")
     print("Yellow dots     = 10 cm Isaac grid intersections (DRAW_ISAAC_GRID_LINES).")
     print("Blue dot        = where the HSV blob detector found the cylinder in SIM.")

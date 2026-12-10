@@ -5,10 +5,13 @@ create_augmented_datasets.py
 Builds 3 augmented LeRobot v3.0 datasets from two source datasets:
 # "FullGrid" changed to "AnchoredCamera" throughout.  may need to change again, depending on what datasets you are using
 # 10/29/2026
+# 2026-11-12: source/target repo_ids updated to the "Final" datasets
+# (AnchoredCamera_Final_20261028_141938 / AnchoredCamera_Final_20261028_sim)
+# and the Final_* output names.
 
-  1. AnchoredCamera_double_sim   : 15 SIM episodes  × 2 → 30, shuffled
-  2. AnchoredCamera_double_real  : 15 REAL episodes × 2 → 30, shuffled
-  3. AnchoredCamera_combo_real_sim : 15 SIM + 15 REAL → 30, shuffled
+  1. Final_DoubleSim   : 15 SIM episodes  × 2 → 30, shuffled
+  2. Final_DoubleReal  : 15 REAL episodes × 2 → 30, shuffled
+  3. Final_ComboRealSim : 15 SIM + 15 REAL → 30, shuffled
 
 For each new dataset:
   - Shuffles/duplicates episodes with a fixed seed (printed to stdout)
@@ -76,8 +79,8 @@ def with_retries(fn, *, tries: int = 5, base_delay: float = 5.0, what: str = "op
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 HF_OWNER   = "Screener2"
-SIM_REPO   = f"{HF_OWNER}/AnchoredCamera_20261028_sim"
-REAL_REPO  = f"{HF_OWNER}/AnchoredCamera_20261028_141938"
+SIM_REPO   = f"{HF_OWNER}/AnchoredCamera_Final_20261028_sim"
+REAL_REPO  = f"{HF_OWNER}/AnchoredCamera_Final_20261028_141938"
 CACHE_DIR  = Path.home() / ".cache" / "huggingface" / "lerobot"
 VIDEO_CAM  = "observation.images.overhead"
 VIDEO_TS_COL = f"videos/{VIDEO_CAM}/from_timestamp"
@@ -85,17 +88,17 @@ FRAME_W, FRAME_H = 640, 480   # overhead camera resolution (matches cylinder_to_
 
 TARGETS = [
     {
-        "repo_id":    f"{HF_OWNER}/AnchoredCamera_double_sim",
+        "repo_id":    f"{HF_OWNER}/Final_DoubleSim",
         "episodes":   [("sim", i) for i in range(15)] * 2,   # 30 total, shuffled
         "task":       "Green cylinder to yellow bucket (sim)",
     },
     {
-        "repo_id":    f"{HF_OWNER}/AnchoredCamera_double_real",
+        "repo_id":    f"{HF_OWNER}/Final_DoubleReal",
         "episodes":   [("real", i) for i in range(15)] * 2,  # 30 total, shuffled
         "task":       "Green cylinder to yellow bucket",
     },
     {
-        "repo_id":    f"{HF_OWNER}/AnchoredCamera_combo_real_sim",
+        "repo_id":    f"{HF_OWNER}/Final_ComboRealSim",
         "episodes":   [("sim",  i) for i in range(15)]        # 30 total, shuffled
                     + [("real", i) for i in range(15)],
         "task":       "Green cylinder to yellow bucket",

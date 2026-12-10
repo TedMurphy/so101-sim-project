@@ -18,8 +18,12 @@ import numpy as np
 import torch
 import uuid
 
-from lerobot.teleoperators.so101_leader import SO101LeaderConfig
-from lerobot.robots.so101_follower import SO101FollowerConfig
+# --- 2026-11-13: updated for lerobot v0.5.2 (was pinned against v0.4.x via
+# ~/lerobot_src). SO101-specific teleop/robot modules were merged into
+# shared so_leader/so_follower packages; a few utility functions moved to
+# new modules. Class/function names themselves are unchanged. ---
+from lerobot.teleoperators.so_leader import SO101LeaderConfig
+from lerobot.robots.so_follower import SO101FollowerConfig
 
 from lerobot.cameras.opencv import OpenCVCameraConfig
 from lerobot.configs.policies import PreTrainedConfig
@@ -30,10 +34,10 @@ from lerobot.datasets.pipeline_features import (
     aggregate_pipeline_dataset_features,
     create_initial_features,
 )
-from lerobot.datasets.utils import build_dataset_frame, combine_feature_dicts
+from lerobot.utils.feature_utils import build_dataset_frame, combine_feature_dicts
 from lerobot.utils.constants import OBS_STR
-from lerobot.utils.control_utils import predict_action
-from lerobot.utils.utils import get_safe_torch_device
+from lerobot.common.control_utils import predict_action
+from lerobot.utils.device_utils import get_safe_torch_device
 from lerobot.policies.utils import make_robot_action
 from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
@@ -150,7 +154,7 @@ class LeRobotSO101Interface:
         # mapped_deg[0] = -mapped_deg[0]  # disabled: objects swapped to correct side instead
         # mapped_deg[4] -= 90.0  # Wrist_Roll offset: sim jaw opens side-to-side like real robot
         mapped_deg[4] -= 90.0  # Wrist_Roll offset: sim jaw opens side-to-side like real robot
-        
+
         return mapped_deg * torch.pi / 180
 
     def get_raw_actions_from_radians(self, raw_values):
