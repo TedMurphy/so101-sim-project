@@ -14,3 +14,4 @@ This was the SO101 robotic arm R2S2R project I started 3/3/26.  Ended 12/10/26
 - running the SIM policy in REAL, however, failed.  Close, but failed pick and place.
 - presumably the cause of the failure of the REAL policy in SIM was the same as caused the failure of the SIM policy in REAL
 - also developed a means of extending the SIM policies in SIM.  Very nice, and worked in SIM.  But did not help in REAL
+- https://huggingface.co/Screener2 for datasets and policies in this project
