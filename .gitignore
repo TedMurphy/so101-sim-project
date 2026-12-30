@@ -2,3 +2,7 @@
 *.pyc
 *.egg-info/
 save/
+sent_to_claude/
+*.bak_*
+source/sim_to_real_so101/Pasted image.png
+source/sim_to_real_so101/real_image_2026-12-19-094234.jpg
