@@ -18,4 +18,3 @@ This was the SO101 robotic arm R2S2R project I started 3/3/26.  Ended 12/10/26
 - moving away from policies towards using an llm and skills to move the robot.
 - check out run_agent_in_sim.py and run_agent_in_real.py
 - failure in using home brewed ik makes me think I should switch to a MoveIt stack.  maybe qwen as well.
-- 
